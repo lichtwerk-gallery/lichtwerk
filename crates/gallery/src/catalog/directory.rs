@@ -1,7 +1,9 @@
-use super::{Cursor, Filter, Page, PageError, Sort, name_sort_key, pattern, push_album_cards};
+use super::{
+    Cursor, Filter, Page, PageError, Sort, name_sort_key, page_cursor, pattern, push_album_cards,
+};
 use crate::State;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgConnection, QueryBuilder};
+use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder};
 
 #[derive(Serialize, Deserialize, FromRow)]
 pub struct Term {
@@ -26,6 +28,13 @@ pub struct DirectoryEntry {
     image_count: Option<i64>,
 }
 
+#[derive(FromRow)]
+struct DirectoryRow {
+    #[sqlx(flatten)]
+    entry: DirectoryEntry,
+    page_name: String,
+}
+
 #[derive(Serialize)]
 pub struct Options {
     people: Vec<Term>,
@@ -33,62 +42,303 @@ pub struct Options {
     tags: Vec<Term>,
 }
 
-pub async fn directory(state: &State, filter: Filter) -> Result<Page<DirectoryEntry>, PageError> {
-    let cursor = match filter.cursor {
-        Some(cursor @ (Cursor::Tag(_) | Cursor::Album(_) | Cursor::SiteAlbum(..))) => Some(cursor),
-        Some(_) => return Err(PageError::StaleCursor),
-        None => None,
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryTagPosition {
+    Name { name: String, id: i64 },
+    Date { id: i64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryAlbumPosition {
+    Name {
+        name: String,
+        id: i64,
+        site_key: i64,
+    },
+    Date {
+        id: i64,
+        site_key: i64,
+    },
+}
+
+fn directory_tag_position(
+    requested: Option<Sort>,
+    cursor: Option<&Cursor>,
+    scope: Option<&str>,
+    namespace: Option<&str>,
+) -> Result<Option<DirectoryTagPosition>, PageError> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
     };
+    match (requested, cursor) {
+        (
+            sort @ (None | Some(Sort::NameAsc | Sort::NameDesc)),
+            Cursor::DirectoryTagName {
+                scope: cursor_scope,
+                namespace: cursor_namespace,
+                sort: cursor_sort,
+                key,
+                id,
+            },
+        ) if *cursor_sort == sort
+            && cursor_scope.as_deref() == scope
+            && cursor_namespace.as_deref() == namespace =>
+        {
+            Ok(Some(DirectoryTagPosition::Name {
+                name: key.clone(),
+                id: *id,
+            }))
+        }
+        (
+            Some(sort @ (Sort::DateAsc | Sort::DateDesc)),
+            Cursor::DirectoryTagDate {
+                scope: cursor_scope,
+                namespace: cursor_namespace,
+                sort: cursor_sort,
+                id,
+            },
+        ) if *cursor_sort == sort
+            && cursor_scope.as_deref() == scope
+            && cursor_namespace.as_deref() == namespace =>
+        {
+            Ok(Some(DirectoryTagPosition::Date { id: *id }))
+        }
+        _ => Err(PageError::InvalidCursor),
+    }
+}
+
+fn directory_album_position(
+    requested: Option<Sort>,
+    cursor: Option<&Cursor>,
+    scope: Option<&str>,
+    namespace: Option<&str>,
+) -> Result<Option<DirectoryAlbumPosition>, PageError> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    match (requested, cursor) {
+        (
+            sort @ (None | Some(Sort::NameAsc | Sort::NameDesc)),
+            Cursor::DirectoryAlbumName {
+                scope: cursor_scope,
+                namespace: cursor_namespace,
+                sort: cursor_sort,
+                key,
+                id,
+                site_key,
+            },
+        ) if *cursor_sort == sort
+            && cursor_scope.as_deref() == scope
+            && cursor_namespace.as_deref() == namespace =>
+        {
+            Ok(Some(DirectoryAlbumPosition::Name {
+                name: key.clone(),
+                id: *id,
+                site_key: *site_key,
+            }))
+        }
+        (
+            Some(sort @ (Sort::DateAsc | Sort::DateDesc)),
+            Cursor::DirectoryAlbumDate {
+                scope: cursor_scope,
+                namespace: cursor_namespace,
+                sort: cursor_sort,
+                id,
+                site_key,
+            },
+        ) if *cursor_sort == sort
+            && cursor_scope.as_deref() == scope
+            && cursor_namespace.as_deref() == namespace =>
+        {
+            Ok(Some(DirectoryAlbumPosition::Date {
+                id: *id,
+                site_key: *site_key,
+            }))
+        }
+        _ => Err(PageError::InvalidCursor),
+    }
+}
+
+pub async fn directory(state: &State, filter: Filter) -> Result<Page<DirectoryEntry>, PageError> {
     let album_scope = matches!(filter.scope.as_deref(), None | Some("") | Some("album"))
         && matches!(filter.namespace.as_deref(), None | Some("album"));
     if album_scope {
-        directory_albums(state, &filter, cursor).await
+        directory_albums(state, &filter).await
     } else {
-        directory_tags(state, &filter, cursor).await
+        directory_tags(state, &filter).await
     }
 }
 
-/// Splits a directory cursor into its tag id and the Site tie-breaker used by
-/// the album card ordering.
-fn directory_cursor(cursor: Option<Cursor>) -> (Option<i64>, i64) {
-    match cursor {
-        Some(Cursor::Tag(id) | Cursor::Album(id)) => (Some(id), 0),
-        Some(Cursor::SiteAlbum(site, id)) => (Some(id), site),
-        _ => (None, 0),
-    }
-}
-
-/// Confirms that an empty name-sorted page ended because there are no more
-/// rows, not because the cursor's tag row disappeared.
-async fn ensure_tag_cursor(
-    state: &State,
-    cursor_id: Option<i64>,
+fn push_directory_album_cursor(
+    builder: &mut QueryBuilder<'_, Postgres>,
     sort: Sort,
-    empty: bool,
-) -> Result<(), PageError> {
-    if empty
-        && sort.by_name()
-        && let Some(id) = cursor_id
-    {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tags WHERE id=$1)")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
-        if !exists {
-            return Err(PageError::StaleCursor);
+    name_key: &str,
+    position: &DirectoryAlbumPosition,
+) {
+    match position {
+        DirectoryAlbumPosition::Name { name, id, site_key } => {
+            builder
+                .push(" AND (")
+                .push(name_key)
+                .push(",e.id,COALESCE(e.site_id,0)::bigint) ")
+                .push(sort.after())
+                .push(" (")
+                .push_bind(name.clone())
+                .push(",")
+                .push_bind(*id)
+                .push(",")
+                .push_bind(*site_key)
+                .push(")");
+        }
+        DirectoryAlbumPosition::Date { id, site_key } => {
+            builder
+                .push(" AND (e.id,COALESCE(e.site_id,0)::bigint) ")
+                .push(sort.after())
+                .push(" (")
+                .push_bind(*id)
+                .push(",")
+                .push_bind(*site_key)
+                .push(")");
         }
     }
-    Ok(())
+}
+
+fn next_directory_album_cursor(
+    requested: Option<Sort>,
+    sort: Sort,
+    scope: Option<&str>,
+    namespace: Option<&str>,
+    row: &DirectoryRow,
+) -> Cursor {
+    let id = row.entry.tag.id;
+    let site_key = row.entry.site_id.unwrap_or(0);
+    let scope = scope.map(str::to_owned);
+    let namespace = namespace.map(str::to_owned);
+    if sort.by_name() {
+        Cursor::DirectoryAlbumName {
+            scope,
+            namespace,
+            sort: requested,
+            key: row.page_name.clone(),
+            id,
+            site_key,
+        }
+    } else {
+        Cursor::DirectoryAlbumDate {
+            scope,
+            namespace,
+            sort,
+            id,
+            site_key,
+        }
+    }
+}
+
+fn push_directory_tag_cursor(
+    builder: &mut QueryBuilder<'_, Postgres>,
+    sort: Sort,
+    name_key: &str,
+    position: &DirectoryTagPosition,
+) {
+    match position {
+        DirectoryTagPosition::Name { name, id } => {
+            builder
+                .push(" AND (")
+                .push(name_key)
+                .push(",id) ")
+                .push(sort.after())
+                .push(" (")
+                .push_bind(name.clone())
+                .push(",")
+                .push_bind(*id)
+                .push(")");
+        }
+        DirectoryTagPosition::Date { id } => {
+            builder
+                .push(" AND id ")
+                .push(sort.after())
+                .push(" ")
+                .push_bind(*id);
+        }
+    }
+}
+
+fn next_directory_tag_cursor(
+    requested: Option<Sort>,
+    sort: Sort,
+    scope: Option<&str>,
+    namespace: Option<&str>,
+    row: &DirectoryRow,
+) -> Cursor {
+    let id = row.entry.tag.id;
+    let scope = scope.map(str::to_owned);
+    let namespace = namespace.map(str::to_owned);
+    if sort.by_name() {
+        Cursor::DirectoryTagName {
+            scope,
+            namespace,
+            sort: requested,
+            key: row.page_name.clone(),
+            id,
+        }
+    } else {
+        Cursor::DirectoryTagDate {
+            scope,
+            namespace,
+            sort,
+            id,
+        }
+    }
+}
+
+fn push_directory_tag_filters(builder: &mut QueryBuilder<'_, Postgres>, filter: &Filter) {
+    match filter.scope.as_deref() {
+        Some("person") => builder.push(" AND namespace='person'"),
+        Some("album") => builder.push(" AND false"),
+        Some("general") => builder.push(" AND namespace NOT IN ('person','album')"),
+        _ => &mut *builder,
+    };
+    if let Some(namespace) = filter.namespace.as_deref() {
+        builder
+            .push(" AND namespace=")
+            .push_bind(namespace.to_owned());
+    }
+    if filter.scope.as_deref() == Some("person") {
+        match filter.initial {
+            Some('#') => {
+                builder.push(" AND name COLLATE \"C\" !~ '^[A-Za-z]'");
+            }
+            Some(letter) if letter.is_ascii_alphabetic() => {
+                builder
+                    .push(" AND name COLLATE \"C\" ILIKE ")
+                    .push_bind(format!("{letter}%"));
+            }
+            _ => {}
+        }
+    }
+    if let Some(query) = filter.q.as_deref().filter(|query| !query.trim().is_empty()) {
+        let needle = pattern(query);
+        builder
+            .push(" AND (name ILIKE ")
+            .push_bind(needle.clone())
+            .push(" OR namespace||'::'||name ILIKE ")
+            .push_bind(needle)
+            .push(")");
+    }
 }
 
 async fn directory_albums(
     state: &State,
     filter: &Filter,
-    cursor: Option<Cursor>,
 ) -> Result<Page<DirectoryEntry>, PageError> {
     let limit = i64::from(filter.limit.unwrap_or(72).clamp(1, 100));
-    let sort = filter.sort.unwrap_or(Sort::NameAsc);
-    let name_key = name_sort_key(filter.sort.is_some());
+    let requested = filter.sort;
+    let sort = requested.unwrap_or(Sort::NameAsc);
+    let name_key = name_sort_key(requested.is_some());
+    let cursor = page_cursor(filter)?;
+    let scope = filter.scope.as_deref();
+    let namespace = filter.namespace.as_deref();
+    let position = directory_album_position(requested, cursor.as_ref(), scope, namespace)?;
     let mut builder = QueryBuilder::new("WITH ");
     push_album_cards(&mut builder, None, None, true);
     let include_tags =
@@ -127,31 +377,8 @@ async fn directory_albums(
             .push_bind(needle)
             .push(")");
     }
-    let (cursor_id, cursor_site) = directory_cursor(cursor);
-    if let Some(id) = cursor_id {
-        if sort.by_name() {
-            builder
-                .push(" AND (")
-                .push(name_key)
-                .push(",e.id,COALESCE(e.site_id,0)::bigint) ")
-                .push(sort.after())
-                .push(" (SELECT ")
-                .push(name_key)
-                .push(",id,")
-                .push_bind(cursor_site)
-                .push("::bigint FROM tags WHERE id=")
-                .push_bind(id)
-                .push(")");
-        } else {
-            builder
-                .push(" AND (e.id,COALESCE(e.site_id,0)::bigint) ")
-                .push(sort.after())
-                .push(" (")
-                .push_bind(id)
-                .push(",")
-                .push_bind(cursor_site)
-                .push(")");
-        }
+    if let Some(position) = &position {
+        push_directory_album_cursor(&mut builder, sort, name_key, position);
     }
     if sort.by_name() {
         sort.order(
@@ -167,9 +394,14 @@ async fn directory_albums(
                      CASE WHEN c.is_album THEN tc.image_count END AS media_count,
                      CASE WHEN c.namespace='person' THEN tc.album_count END AS album_count,
                      CASE WHEN c.namespace='person' THEN tc.video_count END AS video_count,
-                     CASE WHEN c.namespace='person' THEN tc.image_count END AS image_count
-              FROM page c JOIN tags tc ON tc.id=c.id",
+                     CASE WHEN c.namespace='person' THEN tc.image_count END AS image_count",
     );
+    if sort.by_name() {
+        builder.push(",c.sort_key AS page_name");
+    } else {
+        builder.push(",''::text AS page_name");
+    }
+    builder.push(" FROM page c JOIN tags tc ON tc.id=c.id");
     if sort.by_name() {
         sort.order(
             &mut builder,
@@ -178,36 +410,28 @@ async fn directory_albums(
     } else {
         sort.order(&mut builder, &["c.id", "COALESCE(c.site_id,0)::bigint"]);
     }
-    let mut items: Vec<DirectoryEntry> =
+    let mut rows: Vec<DirectoryRow> =
         crate::performance::fetch_all(&state.db, builder.build_query_as()).await?;
-    ensure_tag_cursor(state, cursor_id, sort, items.is_empty()).await?;
-    let next = if items.len() > limit as usize {
-        items.pop();
-        items.last().map(|item| {
-            if item.tag.namespace == "album" {
-                if let Some(site) = item.site_id {
-                    Cursor::SiteAlbum(site, item.tag.id)
-                } else {
-                    Cursor::Album(item.tag.id)
-                }
-            } else {
-                Cursor::Tag(item.tag.id)
-            }
-        })
+    let next = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last()
+            .map(|row| next_directory_album_cursor(requested, sort, scope, namespace, row))
     } else {
         None
     };
+    let items = rows.into_iter().map(|row| row.entry).collect();
     Ok(Page { items, next })
 }
 
-async fn directory_tags(
-    state: &State,
-    filter: &Filter,
-    cursor: Option<Cursor>,
-) -> Result<Page<DirectoryEntry>, PageError> {
+async fn directory_tags(state: &State, filter: &Filter) -> Result<Page<DirectoryEntry>, PageError> {
     let limit = i64::from(filter.limit.unwrap_or(72).clamp(1, 100));
-    let sort = filter.sort.unwrap_or(Sort::NameAsc);
-    let name_key = name_sort_key(filter.sort.is_some());
+    let requested = filter.sort;
+    let sort = requested.unwrap_or(Sort::NameAsc);
+    let name_key = name_sort_key(requested.is_some());
+    let cursor = page_cursor(filter)?;
+    let scope = filter.scope.as_deref();
+    let namespace = filter.namespace.as_deref();
+    let position = directory_tag_position(requested, cursor.as_ref(), scope, namespace)?;
     let mut builder = QueryBuilder::new(
         "WITH page AS (
            SELECT id,name,namespace,COALESCE(description,lua_description) AS description,
@@ -217,59 +441,9 @@ async fn directory_tags(
         builder.push(",").push(name_key).push(" AS sort_key");
     }
     builder.push(" FROM tags WHERE true");
-    match filter.scope.as_deref() {
-        Some("person") => builder.push(" AND namespace='person'"),
-        Some("album") => builder.push(" AND false"),
-        Some("general") => builder.push(" AND namespace NOT IN ('person','album')"),
-        _ => &mut builder,
-    };
-    if let Some(namespace) = filter.namespace.as_deref() {
-        builder
-            .push(" AND namespace=")
-            .push_bind(namespace.to_owned());
-    }
-    if filter.scope.as_deref() == Some("person") {
-        match filter.initial {
-            Some('#') => {
-                builder.push(" AND name COLLATE \"C\" !~ '^[A-Za-z]'");
-            }
-            Some(letter) if letter.is_ascii_alphabetic() => {
-                builder
-                    .push(" AND name COLLATE \"C\" ILIKE ")
-                    .push_bind(format!("{letter}%"));
-            }
-            _ => {}
-        }
-    }
-    if let Some(query) = filter.q.as_deref().filter(|query| !query.trim().is_empty()) {
-        let needle = pattern(query);
-        builder
-            .push(" AND (name ILIKE ")
-            .push_bind(needle.clone())
-            .push(" OR namespace||'::'||name ILIKE ")
-            .push_bind(needle)
-            .push(")");
-    }
-    let (cursor_id, _) = directory_cursor(cursor);
-    if let Some(id) = cursor_id {
-        if sort.by_name() {
-            builder
-                .push(" AND (")
-                .push(name_key)
-                .push(",id) ")
-                .push(sort.after())
-                .push(" (SELECT ")
-                .push(name_key)
-                .push(",id FROM tags WHERE id=")
-                .push_bind(id)
-                .push(")");
-        } else {
-            builder
-                .push(" AND id ")
-                .push(sort.after())
-                .push(" ")
-                .push_bind(id);
-        }
+    push_directory_tag_filters(&mut builder, filter);
+    if let Some(position) = &position {
+        push_directory_tag_cursor(&mut builder, sort, name_key, position);
     }
     if sort.by_name() {
         sort.order(&mut builder, &[name_key, "id"]);
@@ -281,23 +455,29 @@ async fn directory_tags(
                      c.description,c.source_path,c.manual_order,NULL::bigint AS media_count,
                      CASE WHEN c.namespace='person' THEN t.album_count END AS album_count,
                      CASE WHEN c.namespace='person' THEN t.video_count END AS video_count,
-                     CASE WHEN c.namespace='person' THEN t.image_count END AS image_count
-              FROM page c JOIN tags t ON t.id=c.id",
+                     CASE WHEN c.namespace='person' THEN t.image_count END AS image_count",
     );
+    if sort.by_name() {
+        builder.push(",c.sort_key AS page_name");
+    } else {
+        builder.push(",''::text AS page_name");
+    }
+    builder.push(" FROM page c JOIN tags t ON t.id=c.id");
     if sort.by_name() {
         sort.order(&mut builder, &["c.sort_key", "c.id"]);
     } else {
         sort.order(&mut builder, &["c.id"]);
     }
-    let mut items: Vec<DirectoryEntry> =
+    let mut rows: Vec<DirectoryRow> =
         crate::performance::fetch_all(&state.db, builder.build_query_as()).await?;
-    ensure_tag_cursor(state, cursor_id, sort, items.is_empty()).await?;
-    let next = if items.len() > limit as usize {
-        items.pop();
-        items.last().map(|item| Cursor::Tag(item.tag.id))
+    let next = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last()
+            .map(|row| next_directory_tag_cursor(requested, sort, scope, namespace, row))
     } else {
         None
     };
+    let items = rows.into_iter().map(|row| row.entry).collect();
     Ok(Page { items, next })
 }
 
@@ -458,7 +638,11 @@ pub fn normalize_description(input: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::tag_parts;
+    use super::{
+        DirectoryAlbumPosition, DirectoryTagPosition, directory_album_position,
+        directory_tag_position, tag_parts,
+    };
+    use crate::catalog::{Cursor, PageError, Sort};
 
     #[test]
     fn normalizes_namespace_and_preserves_display_name() {
@@ -490,5 +674,171 @@ mod tests {
         assert!(tag_parts(&format!("{namespace}::{name}")).is_some());
         assert!(tag_parts(&format!("{namespace}a::{name}")).is_none());
         assert!(tag_parts(&format!("{namespace}::{name}é")).is_none());
+    }
+
+    #[test]
+    fn tag_cursor_matches_requested_name_or_date_sort_and_scope() {
+        let explicit = Cursor::DirectoryTagName {
+            scope: Some("person".into()),
+            namespace: Some("person".into()),
+            sort: Some(Sort::NameAsc),
+            key: "ada".into(),
+            id: 4,
+        };
+        assert_eq!(
+            directory_tag_position(
+                Some(Sort::NameAsc),
+                Some(&explicit),
+                Some("person"),
+                Some("person")
+            )
+            .expect("matching name cursor"),
+            Some(DirectoryTagPosition::Name {
+                name: "ada".into(),
+                id: 4,
+            })
+        );
+        assert!(matches!(
+            directory_tag_position(
+                Some(Sort::NameDesc),
+                Some(&explicit),
+                Some("person"),
+                Some("person")
+            ),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_tag_position(
+                Some(Sort::NameAsc),
+                Some(&explicit),
+                Some("general"),
+                Some("person")
+            ),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_tag_position(
+                Some(Sort::NameAsc),
+                Some(&explicit),
+                Some("person"),
+                Some("other")
+            ),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_tag_position(None, Some(&explicit), Some("person"), Some("person")),
+            Err(PageError::InvalidCursor)
+        ));
+        let default = Cursor::DirectoryTagName {
+            scope: None,
+            namespace: None,
+            sort: None,
+            key: "Ada".into(),
+            id: 4,
+        };
+        assert_eq!(
+            directory_tag_position(None, Some(&default), None, None)
+                .expect("matching default cursor"),
+            Some(DirectoryTagPosition::Name {
+                name: "Ada".into(),
+                id: 4,
+            })
+        );
+        assert!(matches!(
+            directory_tag_position(Some(Sort::NameAsc), Some(&default), None, None),
+            Err(PageError::InvalidCursor)
+        ));
+        let date = Cursor::DirectoryTagDate {
+            scope: Some("person".into()),
+            namespace: None,
+            sort: Sort::DateDesc,
+            id: 4,
+        };
+        assert_eq!(
+            directory_tag_position(Some(Sort::DateDesc), Some(&date), Some("person"), None)
+                .expect("matching date cursor"),
+            Some(DirectoryTagPosition::Date { id: 4 })
+        );
+        assert!(matches!(
+            directory_tag_position(Some(Sort::DateAsc), Some(&date), Some("person"), None),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_tag_position(Some(Sort::DateDesc), Some(&date), Some("general"), None),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_tag_position(
+                Some(Sort::DateDesc),
+                Some(&explicit),
+                Some("person"),
+                Some("person")
+            ),
+            Err(PageError::InvalidCursor)
+        ));
+    }
+
+    #[test]
+    fn album_cursor_keeps_name_id_site_key_and_scope() {
+        let name = Cursor::DirectoryAlbumName {
+            scope: Some("album".into()),
+            namespace: None,
+            sort: Some(Sort::NameDesc),
+            key: "trip".into(),
+            id: 9,
+            site_key: 12,
+        };
+        assert_eq!(
+            directory_album_position(Some(Sort::NameDesc), Some(&name), Some("album"), None)
+                .expect("matching album name cursor"),
+            Some(DirectoryAlbumPosition::Name {
+                name: "trip".into(),
+                id: 9,
+                site_key: 12,
+            })
+        );
+        assert!(matches!(
+            directory_album_position(Some(Sort::NameAsc), Some(&name), Some("album"), None),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_album_position(None, Some(&name), Some("album"), None),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_album_position(Some(Sort::NameDesc), Some(&name), None, None),
+            Err(PageError::InvalidCursor)
+        ));
+        let date = Cursor::DirectoryAlbumDate {
+            scope: Some("album".into()),
+            namespace: None,
+            sort: Sort::DateAsc,
+            id: 9,
+            site_key: 0,
+        };
+        assert_eq!(
+            directory_album_position(Some(Sort::DateAsc), Some(&date), Some("album"), None)
+                .expect("matching album date cursor"),
+            Some(DirectoryAlbumPosition::Date { id: 9, site_key: 0 })
+        );
+        assert!(matches!(
+            directory_album_position(Some(Sort::DateAsc), Some(&name), Some("album"), None),
+            Err(PageError::InvalidCursor)
+        ));
+        assert!(matches!(
+            directory_album_position(
+                Some(Sort::NameAsc),
+                Some(&Cursor::DirectoryTagName {
+                    scope: Some("album".into()),
+                    namespace: None,
+                    sort: Some(Sort::NameAsc),
+                    key: "x".into(),
+                    id: 1,
+                }),
+                Some("album"),
+                None
+            ),
+            Err(PageError::InvalidCursor)
+        ));
     }
 }

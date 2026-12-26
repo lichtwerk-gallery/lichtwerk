@@ -19,8 +19,9 @@ with client.open(login, timeout=10):
     pass
 
 def media_cursor(media_id):
-    """A /api/media page cursor: URL-safe base64 of 'm' plus the media id."""
-    return base64.urlsafe_b64encode(f"m{media_id}".encode()).decode().rstrip("=")
+    """A default-order /api/media cursor: URL-safe base64 of the JSON token."""
+    payload = json.dumps({"k": "media_default", "id": media_id}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(payload).decode().rstrip("=")
 
 for label, query in [
     ("media", ""),

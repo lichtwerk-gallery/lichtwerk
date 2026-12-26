@@ -136,8 +136,9 @@ async fn manual_order_and_reset_restore_album_sequence(db: PgPool) -> Result<()>
     let id = g.id("10.jpg").await?;
     tag_media::move_item(&g.state, album, id, -1).await?;
     let path = format!("/api/media?gallery={album}&limit=1");
-    assert_eq!(g.get(&path).await?["items"][0]["id"], id);
-    let cursor = catalog::Cursor::Media(id).encode();
+    let first = g.get(&path).await?;
+    assert_eq!(first["items"][0]["id"], id);
+    let cursor = first["next"].as_str().expect("media cursor");
     assert_eq!(
         g.get(&format!("{path}&cursor={cursor}")).await?["items"][0]["name"],
         "2.jpg"
@@ -148,7 +149,9 @@ async fn manual_order_and_reset_restore_album_sequence(db: PgPool) -> Result<()>
 }
 
 #[sqlx::test]
-async fn stale_page_cursors_are_rejected_instead_of_ending_the_list(db: PgPool) -> Result<()> {
+async fn deleted_media_cursor_resumes_and_mismatched_cursors_are_rejected(
+    db: PgPool,
+) -> Result<()> {
     let g = Gallery::new(db).await?;
     let album = g.album().await?;
     let id = g.id("10.jpg").await?;
@@ -162,9 +165,13 @@ async fn stale_page_cursors_are_rejected_instead_of_ending_the_list(db: PgPool) 
         .bind(id)
         .execute(&g.state.db)
         .await?;
+    let next = g.get(&format!("{path}&cursor={cursor}")).await?;
+    assert_eq!(next["items"][0]["name"], "2.jpg");
+
+    let wrong = catalog::Cursor::MediaDefault { id: 1 }.encode()?;
     let response = g
         .request(
-            Request::get(format!("{path}&cursor={cursor}"))
+            Request::get(format!("/api/tags?cursor={wrong}"))
                 .header("cookie", &g.cookie)
                 .body(Body::empty())?,
         )
@@ -172,15 +179,57 @@ async fn stale_page_cursors_are_rejected_instead_of_ending_the_list(db: PgPool) 
     assert_eq!(response.status(), 400);
     assert_eq!(decode(response).await?["code"], "invalid_cursor");
 
-    let missing_media = catalog::Cursor::Media(i64::MAX).encode();
-    let missing_tag = catalog::Cursor::Tag(i64::MAX).encode();
-    let missing_album = catalog::Cursor::Album(i64::MAX).encode();
+    let missing_media = catalog::Cursor::MediaDefault { id: i64::MAX }.encode()?;
+    let page = g
+        .get(&format!("/api/media?limit=1&cursor={missing_media}"))
+        .await?;
+    assert_eq!(page["items"].as_array().expect("media page").len(), 1);
+
+    let name_cursor = g.get("/api/media?sort=name_asc&limit=1").await?["next"]
+        .as_str()
+        .expect("name cursor")
+        .to_owned();
     for path in [
-        format!("/api/media?sort=name_asc&cursor={missing_media}"),
-        format!("/api/media?sort=date_desc&cursor={missing_media}"),
-        format!("/api/tags?cursor={missing_tag}"),
-        format!("/api/albums?sort=name_asc&cursor={missing_album}"),
-        format!("/api/albums?sort=date_asc&cursor={missing_album}"),
+        format!("/api/media?sort=date_desc&limit=1&cursor={name_cursor}"),
+        format!("/api/media?limit=1&cursor={name_cursor}"),
+        format!("/api/albums?cursor={name_cursor}"),
+    ] {
+        let response = g
+            .request(
+                Request::get(&path)
+                    .header("cookie", &g.cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), 400, "{path}");
+        assert_eq!(decode(response).await?["code"], "invalid_cursor", "{path}");
+    }
+    Ok(())
+}
+
+#[sqlx::test]
+async fn malformed_cursor_payloads_return_invalid_cursor(db: PgPool) -> Result<()> {
+    let g = Gallery::new(db).await?;
+    let nul_album = catalog::Cursor::AlbumsName {
+        sort: catalog::Sort::NameAsc,
+        key: "a\u{0}b".into(),
+        is_video: false,
+        id: 1,
+        site_key: 0,
+    }
+    .encode()?;
+    let nul_site = catalog::Cursor::SiteName {
+        sort: None,
+        key: "a\u{0}b".into(),
+        id: 1,
+    }
+    .encode()?;
+    for path in [
+        format!("/api/albums?sort=name_asc&cursor={nul_album}"),
+        format!("/api/sites?cursor={nul_site}"),
+        "/api/media?cursor=not-a-cursor".to_owned(),
+        "/api/media?cursor=bTE".to_owned(),
+        "/api/media?cursor=".to_owned(),
     ] {
         let response = g
             .request(
@@ -979,7 +1028,11 @@ async fn standalone_videos_and_album_counts_use_the_catalog_memberships(db: PgPo
     let video_cursor = videos["next"].as_str().expect("video cursor");
     assert_eq!(
         catalog::Cursor::decode(video_cursor),
-        Some(catalog::Cursor::Video(video))
+        Some(catalog::Cursor::AlbumsDefault {
+            is_video: true,
+            id: video,
+            site_key: 0,
+        })
     );
     let last = g.get(&format!("{path}&cursor={video_cursor}")).await?;
     assert_eq!(last["items"][0]["video"]["id"], g.id("clip.mp4").await?);
@@ -1122,7 +1175,7 @@ async fn gallery_intersection_and_album_cursor_keep_membership(db: PgPool) -> Re
         .await?;
     assert_eq!(page["items"][0]["id"], id);
     assert_eq!(page["next"], Value::Null);
-    let cursor = catalog::Cursor::Media(id).encode();
+    let cursor = catalog::Cursor::MediaDefault { id }.encode()?;
     assert!(
         g.get(&format!("/api/media?cursor={cursor}")).await?["items"]
             .as_array()
@@ -1739,7 +1792,7 @@ async fn foreign_key_violations_map_to_invalid_assignment(db: PgPool) -> Result<
 #[sqlx::test]
 async fn invalid_tag_updates_and_foreign_directory_cursors_are_rejected(db: PgPool) -> Result<()> {
     let g = Gallery::new(db).await?;
-    let wrong = catalog::Cursor::Media(1).encode();
+    let wrong = catalog::Cursor::MediaDefault { id: 1 }.encode()?;
     let response = g
         .request(
             Request::get(format!("/api/tags?cursor={wrong}"))

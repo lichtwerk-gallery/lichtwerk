@@ -1,13 +1,15 @@
 mod albums;
+mod cursor;
 mod directory;
 mod labels;
 mod media;
 mod sites;
 
 use crate::media::MediaKind;
-use base64::Engine as _;
-use serde::{Deserialize, Serialize, de::Error as _};
+use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder};
+
+pub use cursor::{Cursor, KeyBytes};
 
 pub use albums::{Album, AlbumDetail, AlbumTagGroup, album_detail, album_tags, albums};
 pub use directory::{
@@ -18,78 +20,7 @@ pub use labels::{Label, LabelError, Labels, Target, bulk_label, label, labels};
 pub use media::{Asset, media};
 pub use sites::{SiteEntry, site, site_albums, sites};
 
-/// Position where a paged list continues. Each list kind emits and accepts
-/// only its own cursor variants; on the API the cursor travels as URL-safe
-/// base64 so callers treat it as an opaque string instead of a signed id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cursor {
-    /// An album card of the album overview, addressed by its tag id. Used for
-    /// site-less albums and for lists where the site is already fixed by the
-    /// route.
-    Album(i64),
-    /// A site-associated album card, addressed by its site and tag id.
-    SiteAlbum(i64, i64),
-    /// A standalone video card of the album overview, addressed by its media id.
-    Video(i64),
-    /// A row of the media list, addressed by its media id.
-    Media(i64),
-    /// A row of the tag directory, addressed by its tag id.
-    Tag(i64),
-    /// A row of the site directory, addressed by its tag id.
-    Site(i64),
-}
-
-impl Cursor {
-    pub fn encode(self) -> String {
-        let text = match self {
-            Self::Album(id) => format!("a{id}"),
-            Self::SiteAlbum(site, album) => format!("b{site}:{album}"),
-            Self::Video(id) => format!("v{id}"),
-            Self::Media(id) => format!("m{id}"),
-            Self::Tag(id) => format!("t{id}"),
-            Self::Site(id) => format!("s{id}"),
-        };
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
-    }
-
-    /// Reverses [`Self::encode`], rejecting anything that is not a cursor
-    /// this API issued.
-    pub fn decode(value: &str) -> Option<Self> {
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(value)
-            .ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        let (kind, rest) = text.split_at_checked(1)?;
-        let parse = |value: &str| value.parse::<i64>().ok().filter(|id| *id > 0);
-        match kind {
-            "a" => Some(Self::Album(parse(rest)?)),
-            "b" => {
-                let (site, album) = rest.split_once(':')?;
-                Some(Self::SiteAlbum(parse(site)?, parse(album)?))
-            }
-            "v" => Some(Self::Video(parse(rest)?)),
-            "m" => Some(Self::Media(parse(rest)?)),
-            "t" => Some(Self::Tag(parse(rest)?)),
-            "s" => Some(Self::Site(parse(rest)?)),
-            _ => None,
-        }
-    }
-}
-
-impl Serialize for Cursor {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.encode())
-    }
-}
-
-impl<'de> Deserialize<'de> for Cursor {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::decode(&value).ok_or_else(|| D::Error::custom("invalid page cursor"))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sort {
     NameAsc,
@@ -136,13 +67,13 @@ pub(super) fn name_sort_key(explicit_sort: bool) -> &'static str {
     if explicit_sort { "lower(name)" } else { "name" }
 }
 
-/// Failure of a paged catalog query. A cursor whose anchor row disappeared
-/// between pages is reported explicitly instead of yielding an empty page,
-/// so callers can reload the list rather than silently stopping at a boundary.
+/// Failure of a paged catalog query. A cursor that does not match the
+/// requested list, ordering, or scope is reported explicitly instead of being
+/// interpreted against unrelated keys, so callers reload from the start.
 #[derive(Debug)]
 pub enum PageError {
     Database(sqlx::Error),
-    StaleCursor,
+    InvalidCursor,
 }
 
 impl From<sqlx::Error> for PageError {
@@ -151,9 +82,36 @@ impl From<sqlx::Error> for PageError {
     }
 }
 
+impl std::fmt::Display for PageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "{error}"),
+            Self::InvalidCursor => formatter.write_str("invalid page cursor"),
+        }
+    }
+}
+
+impl std::error::Error for PageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::InvalidCursor => None,
+        }
+    }
+}
+
+pub(super) fn page_cursor(filter: &Filter) -> Result<Option<Cursor>, PageError> {
+    match filter.cursor.as_deref() {
+        Some(value) => Cursor::decode(value)
+            .map(Some)
+            .ok_or(PageError::InvalidCursor),
+        None => Ok(None),
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct Filter {
-    pub cursor: Option<Cursor>,
+    pub cursor: Option<String>,
     pub sort: Option<Sort>,
     pub person: Option<i64>,
     pub album: Option<i64>,
@@ -177,7 +135,23 @@ pub enum KindFilter {
 #[derive(Serialize)]
 pub struct Page<T> {
     items: Vec<T>,
+    #[serde(serialize_with = "serialize_cursor")]
     next: Option<Cursor>,
+}
+
+fn serialize_cursor<S>(next: &Option<Cursor>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match next {
+        Some(cursor) => {
+            let text = cursor
+                .encode()
+                .map_err(<S::Error as serde::ser::Error>::custom)?;
+            serializer.serialize_some(&text)
+        }
+        None => serializer.serialize_none(),
+    }
 }
 
 fn add_common_filters(builder: &mut QueryBuilder<'_, Postgres>, filter: &Filter, target: Target) {
@@ -292,48 +266,7 @@ fn pattern(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cursor, pattern};
-    use base64::Engine as _;
-
-    #[test]
-    fn cursors_round_trip_through_url_safe_base64() {
-        for cursor in [
-            Cursor::Album(42),
-            Cursor::SiteAlbum(7, 42),
-            Cursor::Video(i64::MAX),
-            Cursor::Media(1),
-            Cursor::Tag(1234567890),
-            Cursor::Site(9876543210),
-        ] {
-            let encoded = cursor.encode();
-            assert_eq!(Cursor::decode(&encoded), Some(cursor), "{encoded:?}");
-            assert!(
-                encoded
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-                "{encoded:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_cursor_values_the_api_never_issues() {
-        let encoded = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
-        for value in [
-            String::new(),
-            "!!!".into(),
-            "42".into(),
-            encoded(""),
-            encoded("42"),
-            encoded("x1"),
-            encoded("media"),
-            encoded("a9223372036854775808"),
-            encoded("b1"),
-            encoded("b1:x"),
-        ] {
-            assert_eq!(Cursor::decode(&value), None, "{value:?}");
-        }
-    }
+    use super::pattern;
 
     #[test]
     fn prepares_search_patterns_for_like_queries() {

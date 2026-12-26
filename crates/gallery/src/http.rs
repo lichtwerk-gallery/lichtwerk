@@ -64,7 +64,7 @@ impl From<catalog::PageError> for Error {
     fn from(error: catalog::PageError) -> Self {
         match error {
             catalog::PageError::Database(error) => error.into(),
-            catalog::PageError::StaleCursor => bad_cursor(),
+            catalog::PageError::InvalidCursor => bad_cursor(),
         }
     }
 }
@@ -94,7 +94,7 @@ fn bad_cursor() -> Error {
     Error(
         StatusCode::BAD_REQUEST,
         "invalid_cursor",
-        "The page cursor is invalid or no longer valid",
+        "The page cursor is invalid",
     )
 }
 
