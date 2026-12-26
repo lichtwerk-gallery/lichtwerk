@@ -823,48 +823,18 @@ async fn serve_preview(
     variant: Variant,
     mut request: Request,
 ) -> Api<Response> {
-    let source = media::source(state, id)
-        .await?
-        .filter(|source| source.version == version)
-        .ok_or_else(missing)?;
-    if !variant.supports(source.kind) {
-        return Err(missing());
-    }
+    let source = preview_source(state, id, version, variant).await?;
     let (path, current) = match media::preview(state, id, version, variant)
         .await
         .map_err(internal)?
     {
         media::Preview::Ready { path, current } => (path, current),
-        media::Preview::Pending => {
-            return Ok((
-                StatusCode::ACCEPTED,
-                [(header::RETRY_AFTER, "3")],
-                Json(json!({"state":"queued"})),
-            )
-                .into_response());
-        }
-        media::Preview::Failed => {
-            return Err(Error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "preview_failed",
-                "Could not generate the preview",
-            ));
-        }
+        media::Preview::Pending => return Ok(queued_preview()),
+        media::Preview::Failed => return Err(preview_failed()),
     };
-    let filename = path.file_name().ok_or_else(missing)?.to_string_lossy();
-    let tag = format!("\"{filename}\"");
-    let etag = HeaderValue::from_str(&format!("W/{tag}")).map_err(internal)?;
-    let cache_control = HeaderValue::from_static(if current {
-        "private, no-cache"
-    } else {
-        "private, no-store"
-    });
-    if current && matches_etag(request.headers(), &tag) {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [(header::CACHE_CONTROL, cache_control), (header::ETAG, etag)],
-        )
-            .into_response());
+    let headers = preview_headers(&path, current)?;
+    if current && matches_etag(request.headers(), &headers.tag) {
+        return Ok(headers.not_modified());
     }
     // Two encodings can be published within the same Last-Modified second.
     request.headers_mut().remove(header::IF_MODIFIED_SINCE);
@@ -873,27 +843,119 @@ async fn serve_preview(
         .await
         .map_err(internal)?
         .into_response();
-    if source.kind == MediaKind::Video && matches!(variant, Variant::VideoStart | Variant::Grid) {
-        // The worker can store video_metadata between our first source read
-        // and publishing the preview, so read it once more before giving up.
-        let metadata = match source.video_metadata {
-            Some(metadata) => Some(metadata),
-            None => media::source(state, id)
-                .await?
-                .filter(|source| source.version == version)
-                .and_then(|source| source.video_metadata),
-        };
-        if let Some(duration) = metadata.as_ref().and_then(media::video_duration)
-            && let Ok(value) = HeaderValue::from_str(&duration.to_string())
-        {
-            response.headers_mut().insert("x-video-duration", value);
-        }
+    if let Some(value) = video_duration_header(state, id, version, variant, &source).await? {
+        response.headers_mut().insert("x-video-duration", value);
     }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, cache_control);
-    response.headers_mut().insert(header::ETAG, etag);
+    headers.apply_to(&mut response);
     Ok(response)
+}
+
+/// Confirms the media source still matches the preview version and that the
+/// variant applies to its media kind.
+async fn preview_source(
+    state: &State,
+    id: i64,
+    version: i64,
+    variant: Variant,
+) -> Api<media::Source> {
+    let source = media::source(state, id)
+        .await?
+        .filter(|source| source.version == version)
+        .ok_or_else(missing)?;
+    if !variant.supports(source.kind) {
+        return Err(missing());
+    }
+    Ok(source)
+}
+
+fn queued_preview() -> Response {
+    (
+        StatusCode::ACCEPTED,
+        [(header::RETRY_AFTER, "3")],
+        Json(json!({"state":"queued"})),
+    )
+        .into_response()
+}
+
+fn preview_failed() -> Error {
+    Error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "preview_failed",
+        "Could not generate the preview",
+    )
+}
+
+/// Validator and cache headers derived from the cached preview file name and
+/// whether the cache row matches the current profile.
+struct PreviewHeaders {
+    tag: String,
+    etag: HeaderValue,
+    cache_control: HeaderValue,
+}
+
+fn preview_headers(path: &std::path::Path, current: bool) -> Api<PreviewHeaders> {
+    let filename = path.file_name().ok_or_else(missing)?.to_string_lossy();
+    let tag = format!("\"{filename}\"");
+    let etag = HeaderValue::from_str(&format!("W/{tag}")).map_err(internal)?;
+    let cache_control = HeaderValue::from_static(if current {
+        "private, no-cache"
+    } else {
+        "private, no-store"
+    });
+    Ok(PreviewHeaders {
+        tag,
+        etag,
+        cache_control,
+    })
+}
+
+impl PreviewHeaders {
+    fn not_modified(&self) -> Response {
+        (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::CACHE_CONTROL, self.cache_control.clone()),
+                (header::ETAG, self.etag.clone()),
+            ],
+        )
+            .into_response()
+    }
+
+    fn apply_to(&self, response: &mut Response) {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, self.cache_control.clone());
+        response
+            .headers_mut()
+            .insert(header::ETAG, self.etag.clone());
+    }
+}
+
+/// Reads the video duration for variants that expose it, re-reading the source
+/// when the worker stored metadata after the first source lookup.
+async fn video_duration_header(
+    state: &State,
+    id: i64,
+    version: i64,
+    variant: Variant,
+    source: &media::Source,
+) -> Api<Option<HeaderValue>> {
+    if source.kind != MediaKind::Video || !matches!(variant, Variant::VideoStart | Variant::Grid) {
+        return Ok(None);
+    }
+    // The worker can store video_metadata between our first source read
+    // and publishing the preview, so read it once more before giving up.
+    let metadata = match &source.video_metadata {
+        Some(metadata) => Some(metadata.clone()),
+        None => media::source(state, id)
+            .await?
+            .filter(|source| source.version == version)
+            .and_then(|source| source.video_metadata),
+    };
+    let Some(duration) = metadata.as_ref().and_then(media::video_duration) else {
+        return Ok(None);
+    };
+    Ok(HeaderValue::from_str(&duration.to_string()).ok())
 }
 
 #[derive(Deserialize)]

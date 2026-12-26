@@ -465,7 +465,7 @@ async fn directory_classification_resolves_people_sites_and_albums_once(db: PgPo
 
     let g = Gallery::new(db).await?;
     let mut connection = g.state.db.acquire().await?;
-    let mut root = DirectoryClassification::new("", false);
+    let mut root = DirectoryClassification::new(super::super::Folder::from_path("", false));
     assert_eq!(root.ensure_person(&mut connection).await?, None);
     assert_eq!(root.ensure_person(&mut connection).await?, None);
     assert_eq!(root.ensure_album(&mut connection, None, None).await?, None);
@@ -480,7 +480,8 @@ async fn directory_classification_resolves_people_sites_and_albums_once(db: PgPo
     };
     assert_eq!(raw_root.ensure_person(&mut connection).await?, None);
 
-    let mut person = DirectoryClassification::new("Cache Person", false);
+    let mut person =
+        DirectoryClassification::new(super::super::Folder::from_path("Cache Person", false));
     let first = person
         .ensure_person(&mut connection)
         .await?
@@ -499,7 +500,8 @@ async fn directory_classification_resolves_people_sites_and_albums_once(db: PgPo
     .await?;
     assert_eq!(people, [first]);
 
-    let mut classified = DirectoryClassification::new("Cache Person/Trip", false);
+    let mut classified =
+        DirectoryClassification::new(super::super::Folder::from_path("Cache Person/Trip", false));
     assert_eq!(
         classified.ensure_person(&mut connection).await?,
         Some(first)

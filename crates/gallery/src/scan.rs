@@ -18,7 +18,7 @@ use source::{
     Mounts, cached_check_mounts, check_mounts, configured_mounts, directory_identity,
     discover_mounts, mount_label, open_directory,
 };
-use sqlx::{Connection, PgConnection, types::Json};
+use sqlx::{Connection, PgConnection, Postgres, Transaction, types::Json};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -328,75 +328,8 @@ async fn prepare_rebuild(connection: &mut PgConnection, scan: i64) -> sqlx::Resu
     .fetch_one(&mut *connection)
     .await?;
     if !exists {
-        let table_names: Vec<String> = CATALOG_TABLES
-            .iter()
-            .map(|table| (*table).to_owned())
-            .collect();
         let mut transaction = connection.begin().await?;
-        sqlx::query(&format!("CREATE SCHEMA {}", quote_identifier(&schema)))
-            .execute(&mut *transaction)
-            .await?;
-        for table in CATALOG_TABLES {
-            sqlx::query(&format!(
-                "CREATE TABLE {} (LIKE public.{} INCLUDING ALL)",
-                catalog_table(&schema, table),
-                quote_identifier(table)
-            ))
-            .execute(&mut *transaction)
-            .await?;
-        }
-        // LIKE copies checks, indexes, and defaults but not foreign keys.
-        // Read their definitions with public on the search path so
-        // pg_get_constraintdef emits unqualified table references, then replay
-        // them with the staging schema first on the search path: catalog
-        // tables resolve to their staging copies while outside tables such as
-        // scans stay public.
-        sqlx::query("SET LOCAL search_path = public")
-            .execute(&mut *transaction)
-            .await?;
-        let constraints: Vec<Constraint> = sqlx::query_as!(
-            Constraint,
-            "SELECT c.relname::text AS \"relname!\", con.conname::text AS \"conname!\",
-                    pg_get_constraintdef(con.oid) AS \"definition!\"
-             FROM pg_constraint con
-             JOIN pg_class c ON c.oid = con.conrelid
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND con.contype = 'f'
-               AND c.relname = ANY($1)
-             ORDER BY c.relname, con.conname",
-            &table_names
-        )
-        .fetch_all(&mut *transaction)
-        .await?;
-        sqlx::query(&format!(
-            "SET LOCAL search_path TO {}, public",
-            quote_identifier(&schema)
-        ))
-        .execute(&mut *transaction)
-        .await?;
-        for constraint in constraints {
-            sqlx::query(&format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} {}",
-                catalog_table(&schema, &constraint.relname),
-                quote_identifier(&constraint.conname),
-                constraint.definition
-            ))
-            .execute(&mut *transaction)
-            .await?;
-        }
-        // Keep IDs ahead of the visible catalog so old preview URLs and cache
-        // entries cannot resolve to new files after the swap.
-        for table in ["media", "tags"] {
-            let sequence = format!("{schema}.{table}_id_seq");
-            let _: i64 = sqlx::query_scalar(&format!(
-                "SELECT setval($1::regclass,
-                    COALESCE((SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END
-                              FROM public.{table}_id_seq), 1), false)"
-            ))
-            .bind(sequence)
-            .fetch_one(&mut *transaction)
-            .await?;
-        }
+        create_rebuild_catalog(&mut transaction, &schema).await?;
         transaction.commit().await?;
     }
     sqlx::query(&format!(
@@ -407,6 +340,101 @@ async fn prepare_rebuild(connection: &mut PgConnection, scan: i64) -> sqlx::Resu
     .await?;
     drop_rebuild_schemas(connection, Some(&schema)).await?;
     Ok(schema)
+}
+
+/// Creates an empty staging catalog whose tables copy the visible catalog's
+/// checks, indexes, defaults, and foreign keys, with ID sequences kept ahead
+/// of the visible ones.
+async fn create_rebuild_catalog(
+    transaction: &mut Transaction<'_, Postgres>,
+    schema: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(&format!("CREATE SCHEMA {}", quote_identifier(schema)))
+        .execute(&mut **transaction)
+        .await?;
+    for table in CATALOG_TABLES {
+        sqlx::query(&format!(
+            "CREATE TABLE {} (LIKE public.{} INCLUDING ALL)",
+            catalog_table(schema, table),
+            quote_identifier(table)
+        ))
+        .execute(&mut **transaction)
+        .await?;
+    }
+    replay_foreign_keys(transaction, schema).await?;
+    advance_staging_sequences(transaction, schema).await?;
+    Ok(())
+}
+
+/// Copies foreign-key definitions from public onto the staging tables.
+/// LIKE copies checks, indexes, and defaults but not foreign keys.
+/// Read their definitions with public on the search path so
+/// pg_get_constraintdef emits unqualified table references, then replay
+/// them with the staging schema first on the search path: catalog
+/// tables resolve to their staging copies while outside tables such as
+/// scans stay public.
+async fn replay_foreign_keys(
+    transaction: &mut Transaction<'_, Postgres>,
+    schema: &str,
+) -> sqlx::Result<()> {
+    let table_names: Vec<String> = CATALOG_TABLES
+        .iter()
+        .map(|table| (*table).to_owned())
+        .collect();
+    sqlx::query("SET LOCAL search_path = public")
+        .execute(&mut **transaction)
+        .await?;
+    let constraints: Vec<Constraint> = sqlx::query_as!(
+        Constraint,
+        "SELECT c.relname::text AS \"relname!\", con.conname::text AS \"conname!\",
+                    pg_get_constraintdef(con.oid) AS \"definition!\"
+             FROM pg_constraint con
+             JOIN pg_class c ON c.oid = con.conrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND con.contype = 'f'
+               AND c.relname = ANY($1)
+             ORDER BY c.relname, con.conname",
+        &table_names
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
+    sqlx::query(&format!(
+        "SET LOCAL search_path TO {}, public",
+        quote_identifier(schema)
+    ))
+    .execute(&mut **transaction)
+    .await?;
+    for constraint in constraints {
+        sqlx::query(&format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} {}",
+            catalog_table(schema, &constraint.relname),
+            quote_identifier(&constraint.conname),
+            constraint.definition
+        ))
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Advances the staging ID sequences past the visible catalog so old preview
+/// URLs and cache entries cannot resolve to new files after the swap.
+async fn advance_staging_sequences(
+    transaction: &mut Transaction<'_, Postgres>,
+    schema: &str,
+) -> sqlx::Result<()> {
+    for table in ["media", "tags"] {
+        let sequence = format!("{schema}.{table}_id_seq");
+        let _: i64 = sqlx::query_scalar(&format!(
+            "SELECT setval($1::regclass,
+                COALESCE((SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END
+                          FROM public.{table}_id_seq), 1), false)"
+        ))
+        .bind(sequence)
+        .fetch_one(&mut **transaction)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn publish_rebuild_catalog(
@@ -467,6 +495,15 @@ async fn publish_rebuild_catalog(
     Ok(())
 }
 
+/// How a scan keeps derived tag counters current. Live scans defer counter
+/// updates and drain the pending set between batches; rebuild scans refresh
+/// all counters before they publish the staging catalog.
+#[derive(Clone, Copy)]
+enum CounterFlush {
+    BetweenBatches,
+    AtPublish,
+}
+
 async fn scan_catalog(
     state: &State,
     connection: &mut PgConnection,
@@ -475,9 +512,37 @@ async fn scan_catalog(
     scripts: &TagScripts,
     staging: Option<&str>,
 ) -> Result<()> {
-    let mounted_roots = !mounts.contains_key("");
     let script = scripts.active().then_some(scripts);
-    let defer_counters = staging.is_none();
+    let counters = if staging.is_none() {
+        CounterFlush::BetweenBatches
+    } else {
+        CounterFlush::AtPublish
+    };
+    scan_directories(state, connection, id, mounts, script, counters).await?;
+    if let Some(schema) = staging {
+        ensure_source_readable(connection, id).await?;
+        finish_scan(state, connection, id, mounts, script, Some(schema)).await?;
+        warn_sqlx_error(
+            drop_rebuild_schemas(connection, None).await,
+            "Could not drop rebuild catalog schemas",
+        );
+    } else {
+        finish_scan(state, connection, id, mounts, script, None).await?;
+        crate::counters::flush_pending(connection).await?;
+    }
+    Ok(())
+}
+
+/// Confirms the source mounts and walks every directory recorded for the scan.
+async fn scan_directories(
+    state: &State,
+    connection: &mut PgConnection,
+    id: i64,
+    mounts: &Mounts,
+    script: Option<&TagScripts>,
+    counters: CounterFlush,
+) -> Result<()> {
+    let mounted_roots = !mounts.contains_key("");
     while let Some(path) = sqlx::query_scalar!(
         "SELECT path FROM scan_dirs WHERE scan_id=$1 ORDER BY path LIMIT 1",
         id
@@ -490,33 +555,53 @@ async fn scan_catalog(
         } else {
             ""
         };
-        let identity = timeout(Duration::from_secs(5), directory_identity(state, name))
-            .await
-            .context("Checking the media mount timed out")??;
-        ensure!(
-            mounts.get(name) == Some(&identity),
-            "Media mount has changed: {}",
-            mount_label(name)
-        );
+        verify_directory_mount(state, mounts, name).await?;
+        let folder = if state.settings.scan_plugins_only {
+            // Plugin-only mode disables built-in person and album classification,
+            // including fallback for empty plugin results.
+            Folder {
+                person: None,
+                album: None,
+            }
+        } else {
+            Folder::from_path(&path, mounted_roots)
+        };
+        let mut directory = DirectoryClassification::new(folder);
         visit(
             state,
             connection,
             id,
             &path,
-            mounted_roots,
+            &mut directory,
             script,
-            defer_counters,
+            counters,
         )
         .await
         .with_context(|| format!("Could not finish scanning directory {path}"))?;
     }
-    if staging.is_some()
-        && let Some(skipped) = sqlx::query!(
-            "SELECT path,error FROM scan_skips WHERE scan_id=$1 ORDER BY path LIMIT 1",
-            id
-        )
-        .fetch_optional(&mut *connection)
-        .await?
+    Ok(())
+}
+
+async fn verify_directory_mount(state: &State, mounts: &Mounts, name: &str) -> Result<()> {
+    let identity = timeout(Duration::from_secs(5), directory_identity(state, name))
+        .await
+        .context("Checking the media mount timed out")??;
+    ensure!(
+        mounts.get(name) == Some(&identity),
+        "Media mount has changed: {}",
+        mount_label(name)
+    );
+    Ok(())
+}
+
+/// Fails a rebuild when any source entry or directory could not be read.
+async fn ensure_source_readable(connection: &mut PgConnection, id: i64) -> Result<()> {
+    if let Some(skipped) = sqlx::query!(
+        "SELECT path,error FROM scan_skips WHERE scan_id=$1 ORDER BY path LIMIT 1",
+        id
+    )
+    .fetch_optional(&mut *connection)
+    .await?
     {
         anyhow::bail!(
             "Could not rebuild the catalog because a source entry was unreadable: {}: {}",
@@ -524,6 +609,19 @@ async fn scan_catalog(
             skipped.error
         );
     }
+    Ok(())
+}
+
+/// Publishes the scanned catalog: imported Lua covers, the final directory
+/// list, completion, and the optional staging swap, in one transaction.
+async fn finish_scan(
+    state: &State,
+    connection: &mut PgConnection,
+    id: i64,
+    mounts: &Mounts,
+    script: Option<&TagScripts>,
+    staging: Option<&str>,
+) -> Result<()> {
     let mut tx = connection.begin().await?;
     if let Some(script) = script {
         publish_lua_covers(&mut tx, id, script).await?;
@@ -532,6 +630,21 @@ async fn scan_catalog(
         discover_mounts(state).await? == *mounts,
         "Media mounts changed during the scan. Start a new scan."
     );
+    mark_scan_complete(&mut tx, id, mounts).await?;
+    crate::tag_media::promote_named_covers(&mut tx, None).await?;
+    if let Some(schema) = staging {
+        crate::counters::refresh_all(&mut tx).await?;
+        publish_rebuild_catalog(&mut tx, id, schema).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn mark_scan_complete(
+    connection: &mut PgConnection,
+    id: i64,
+    mounts: &Mounts,
+) -> sqlx::Result<()> {
     // Unseen files are only marked unavailable: rows and assignments remain so
     // a file returning to the same path regains them. Subtrees that could not
     // be read during this scan are excluded from that reconciliation.
@@ -557,23 +670,8 @@ async fn scan_catalog(
         id,
         Json(mounts) as _
     )
-    .execute(&mut *tx)
+    .execute(&mut *connection)
     .await?;
-    crate::tag_media::promote_named_covers(&mut tx, None).await?;
-    if let Some(schema) = staging {
-        crate::counters::refresh_all(&mut tx).await?;
-        publish_rebuild_catalog(&mut tx, id, schema).await?;
-    }
-    tx.commit().await?;
-    if defer_counters {
-        crate::counters::flush_pending(connection).await?;
-    }
-    if staging.is_some() {
-        warn_sqlx_error(
-            drop_rebuild_schemas(connection, None).await,
-            "Could not drop rebuild catalog schemas",
-        );
-    }
     Ok(())
 }
 
@@ -780,44 +878,46 @@ fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
-async fn flush_batch(
+/// New-file facts resolved before a batch opens its write transaction.
+struct TaggedBatch {
+    /// A new file falls back to the directory's person tag.
+    needs_person: bool,
+    /// New files resolved Lua tags to apply after upserting the media rows.
+    apply_lua_tags: bool,
+}
+
+async fn existing_media_paths(
     connection: &mut PgConnection,
-    scan: i64,
-    directory: &mut DirectoryClassification,
-    batch: &mut Batch,
-    script: Option<&TagScripts>,
-    defer_counters: bool,
-    plugins_only: bool,
-) -> Result<i64> {
-    let paths: Vec<_> = batch.files.iter().map(|file| file.path.as_str()).collect();
-    let existing: HashSet<_> = if paths.is_empty() {
-        HashSet::new()
-    } else {
+    files: &[FileEntry],
+) -> sqlx::Result<HashSet<String>> {
+    let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    Ok(
         sqlx::query_scalar!("SELECT path FROM media WHERE path=ANY($1)", &paths as _)
             .fetch_all(&mut *connection)
             .await?
             .into_iter()
-            .collect()
-    };
+            .collect(),
+    )
+}
 
-    let folder = if plugins_only {
-        // Plugin-only mode disables built-in person and album classification,
-        // including fallback for empty plugin results.
-        Folder {
-            person: None,
-            album: None,
-        }
-    } else {
-        directory.folder.clone()
-    };
-    let mut new_paths = Vec::new();
-    let mut need_person = false;
-    for file in &mut batch.files {
+async fn tag_new_files(
+    script: Option<&TagScripts>,
+    folder: &Folder,
+    files: &mut [FileEntry],
+    existing: &HashSet<String>,
+) -> Result<TaggedBatch> {
+    let mut has_new_files = false;
+    let mut needs_person = false;
+    for file in files {
         // A catalog entry at this path, even if unavailable, already owns
         // its assignments. Only a new path is eligible for Lua import.
         if existing.contains(&file.path) {
             continue;
         }
+        has_new_files = true;
         let tags = if let Some(script) = script {
             script
                 .tags(&file.path, &file.name, file.kind)
@@ -831,18 +931,49 @@ async fn flush_batch(
         if script.is_some() {
             file.lua_tags = Some(tags);
         }
-        need_person |= !file.has_plugin_person && folder.person.is_some();
-        new_paths.push(file.path.clone());
+        needs_person |= !file.has_plugin_person && folder.person.is_some();
     }
+    Ok(TaggedBatch {
+        needs_person,
+        apply_lua_tags: has_new_files && script.is_some(),
+    })
+}
 
+async fn flush_batch(
+    connection: &mut PgConnection,
+    scan: i64,
+    directory: &mut DirectoryClassification,
+    batch: &mut Batch,
+    script: Option<&TagScripts>,
+    counters: CounterFlush,
+) -> Result<i64> {
+    let existing = existing_media_paths(connection, &batch.files).await?;
+    let tagged = tag_new_files(script, &directory.folder, &mut batch.files, &existing).await?;
     if batch.files.is_empty() && batch.directories.is_empty() {
         return Ok(0);
     }
     let mut tx = connection.begin().await?;
+    write_batch(&mut tx, scan, directory, batch, &existing, &tagged).await?;
+    tx.commit().await?;
+    if matches!(counters, CounterFlush::BetweenBatches) {
+        crate::counters::flush_pending_if_needed(connection).await?;
+    }
+    Ok(i64::try_from(batch.files.len())?)
+}
+
+async fn write_batch(
+    connection: &mut PgConnection,
+    scan: i64,
+    directory: &mut DirectoryClassification,
+    batch: &Batch,
+    existing: &HashSet<String>,
+    tagged: &TaggedBatch,
+) -> Result<()> {
+    let folder = directory.folder.clone();
     // Resolve folder identities only for namespaces that at least one media
     // file in this batch needs to take from the built-in fallback.
-    let resolved_person = if need_person {
-        directory.ensure_person(&mut tx).await?
+    let resolved_person = if tagged.needs_person {
+        directory.ensure_person(connection).await?
     } else {
         directory.person_cached()
     };
@@ -852,68 +983,123 @@ async fn flush_batch(
             scan,
             &batch.directories
         )
-        .execute(&mut *tx)
+        .execute(&mut *connection)
         .await?;
     }
-    if !batch.files.is_empty() {
-        let persons: Vec<i64> = batch
-            .files
-            .iter()
-            .map(|file| {
-                if !existing.contains(&file.path)
-                    && folder.person.is_some()
-                    && !file.has_plugin_person
-                {
-                    resolved_person.unwrap_or(0)
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let mut albums = Vec::with_capacity(batch.files.len());
-        let mut sites = Vec::with_capacity(batch.files.len());
-        for file in &batch.files {
-            if existing.contains(&file.path) {
-                sites.push(0);
-                albums.push(0);
-                continue;
+    if batch.files.is_empty() {
+        return Ok(());
+    }
+    let persons: Vec<i64> = batch
+        .files
+        .iter()
+        .map(|file| {
+            if !existing.contains(&file.path) && folder.person.is_some() && !file.has_plugin_person
+            {
+                resolved_person.unwrap_or(0)
+            } else {
+                0
             }
-            let mut site_tags = file
-                .lua_tags
-                .iter()
-                .flatten()
-                .filter(|tag| tag.namespace == "site");
-            let site = if let Some(tag) = site_tags.next() {
-                ensure!(
-                    site_tags.all(|other| other.key == tag.key),
-                    "Media {} has more than one Site",
-                    file.path
-                );
-                Some(directory.ensure_site(&mut tx, tag).await?)
-            } else {
-                None
-            };
-            sites.push(site.unwrap_or(0));
-            let album = if !file.has_plugin_album && folder.album.is_some() {
-                directory
-                    .ensure_album(&mut tx, resolved_person, site)
-                    .await?
-            } else {
-                None
-            };
-            albums.push(album.unwrap_or(0));
+        })
+        .collect();
+    let mut albums = Vec::with_capacity(batch.files.len());
+    let mut sites = Vec::with_capacity(batch.files.len());
+    for file in &batch.files {
+        if existing.contains(&file.path) {
+            sites.push(0);
+            albums.push(0);
+            continue;
         }
-        media::reconcile_scan_batch(&mut tx, scan, &persons, &albums, &sites, &batch.files).await?;
-        let has_new_files = !new_paths.is_empty();
-        if has_new_files && script.is_some() {
-            apply_lua_tags(&mut tx, scan, &batch.files).await?;
-        }
+        let mut site_tags = file
+            .lua_tags
+            .iter()
+            .flatten()
+            .filter(|tag| tag.namespace == "site");
+        let site = if let Some(tag) = site_tags.next() {
+            ensure!(
+                site_tags.all(|other| other.key == tag.key),
+                "Media {} has more than one Site",
+                file.path
+            );
+            Some(directory.ensure_site(connection, tag).await?)
+        } else {
+            None
+        };
+        sites.push(site.unwrap_or(0));
+        let album = if !file.has_plugin_album && folder.album.is_some() {
+            directory
+                .ensure_album(connection, resolved_person, site)
+                .await?
+        } else {
+            None
+        };
+        albums.push(album.unwrap_or(0));
     }
-    tx.commit().await?;
-    if defer_counters {
-        crate::counters::flush_pending_if_needed(connection).await?;
+    media::reconcile_scan_batch(connection, scan, &persons, &albums, &sites, &batch.files).await?;
+    if tagged.apply_lua_tags {
+        apply_lua_tags(connection, scan, &batch.files).await?;
     }
-    Ok(i64::try_from(batch.files.len())?)
+    Ok(())
+}
+
+/// One classified entry of a scanned directory.
+enum ClassifiedEntry {
+    Directory(String),
+    File(FileEntry),
+}
+
+async fn classify_entry(
+    state: &State,
+    connection: &mut PgConnection,
+    id: i64,
+    path: &str,
+    entry: fs::DirEntry,
+) -> Result<Option<ClassifiedEntry>> {
+    let Ok(name) = entry.file_name().into_string() else {
+        tracing::warn!(
+            directory = path,
+            "Skipped a source entry with a non-UTF-8 name"
+        );
+        return Ok(None);
+    };
+    if is_excluded(&name, &state.settings.scan_excludes) {
+        return Ok(None);
+    }
+    let relative = join_path(path, &name);
+    let Some(entry_type) =
+        checked_entry(connection, id, &relative, entry.file_type().await).await?
+    else {
+        return Ok(None);
+    };
+    if !entry_type.is_dir() && !entry_type.is_file() {
+        return Ok(None);
+    }
+    if entry_type.is_dir() {
+        return Ok(Some(ClassifiedEntry::Directory(relative)));
+    }
+    let Some(kind) = kind(&name) else {
+        return Ok(None);
+    };
+    let Some(metadata) = checked_entry(connection, id, &relative, entry.metadata().await).await?
+    else {
+        return Ok(None);
+    };
+    let Some(time) = checked_entry(connection, id, &relative, metadata.modified()).await? else {
+        return Ok(None);
+    };
+    let nanos = match time.duration_since(UNIX_EPOCH) {
+        Ok(value) => value.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    };
+    Ok(Some(ClassifiedEntry::File(FileEntry {
+        path: relative,
+        name,
+        kind,
+        bytes: i64::try_from(metadata.len())?,
+        modified: i64::try_from(nanos)?,
+        lua_tags: None,
+        has_plugin_person: false,
+        has_plugin_album: false,
+    })))
 }
 
 async fn visit(
@@ -921,33 +1107,15 @@ async fn visit(
     connection: &mut PgConnection,
     id: i64,
     path: &str,
-    mounted_roots: bool,
+    directory: &mut DirectoryClassification,
     script: Option<&TagScripts>,
-    defer_counters: bool,
+    counters: CounterFlush,
 ) -> Result<()> {
-    let directory = match open_directory(state, path).await {
-        Ok(directory) => directory,
-        Err(error) => {
-            skip_directory(connection, id, path, &error)
-                .await
-                .context("Could not record a skipped source directory")?;
-            return Ok(());
-        }
-    };
-    let Some(mut entries) = read_directory(
-        connection,
-        id,
-        path,
-        fs::read_dir(descriptor_path(&directory)).await,
-    )
-    .await?
-    else {
+    let Some(mut entries) = open_visit_directory(state, connection, id, path).await? else {
         return Ok(());
     };
     let mut batch = Batch::new();
-    let mut directory = DirectoryClassification::new(path, mounted_roots);
     let mut count = 0i64;
-    let plugins_only = state.settings.scan_plugins_only;
 
     loop {
         let Some(entry) =
@@ -958,76 +1126,51 @@ async fn visit(
         let Some(entry) = entry else {
             break;
         };
-        let Ok(name) = entry.file_name().into_string() else {
-            tracing::warn!(
-                directory = path,
-                "Skipped a source entry with a non-UTF-8 name"
-            );
-            continue;
-        };
-        if is_excluded(&name, &state.settings.scan_excludes) {
-            continue;
-        }
-        let relative = join_path(path, &name);
-        let Some(entry_type) =
-            checked_entry(connection, id, &relative, entry.file_type().await).await?
-        else {
-            continue;
-        };
-        if !entry_type.is_dir() && !entry_type.is_file() {
-            continue;
-        }
-        if entry_type.is_dir() {
-            batch.directories.push(relative);
-        } else if let Some(kind) = kind(&name) {
-            let Some(metadata) =
-                checked_entry(connection, id, &relative, entry.metadata().await).await?
-            else {
-                continue;
-            };
-            let Some(time) = checked_entry(connection, id, &relative, metadata.modified()).await?
-            else {
-                continue;
-            };
-            let nanos = match time.duration_since(UNIX_EPOCH) {
-                Ok(value) => value.as_nanos() as i128,
-                Err(error) => -(error.duration().as_nanos() as i128),
-            };
-            batch.files.push(FileEntry {
-                path: relative,
-                name,
-                kind,
-                bytes: i64::try_from(metadata.len())?,
-                modified: i64::try_from(nanos)?,
-                lua_tags: None,
-                has_plugin_person: false,
-                has_plugin_album: false,
-            });
+        match classify_entry(state, connection, id, path, entry).await? {
+            Some(ClassifiedEntry::Directory(relative)) => batch.directories.push(relative),
+            Some(ClassifiedEntry::File(file)) => batch.files.push(file),
+            None => continue,
         }
         if batch.full() {
-            count += flush_batch(
-                connection,
-                id,
-                &mut directory,
-                &mut batch,
-                script,
-                defer_counters,
-                plugins_only,
-            )
-            .await?;
+            count += flush_batch(connection, id, directory, &mut batch, script, counters).await?;
             batch.clear();
         }
     }
-    count += flush_batch(
+    count += flush_batch(connection, id, directory, &mut batch, script, counters).await?;
+    finish_directory(connection, id, path, count).await?;
+    Ok(())
+}
+
+async fn open_visit_directory(
+    state: &State,
+    connection: &mut PgConnection,
+    id: i64,
+    path: &str,
+) -> Result<Option<fs::ReadDir>> {
+    let directory = match open_directory(state, path).await {
+        Ok(directory) => directory,
+        Err(error) => {
+            skip_directory(connection, id, path, &error)
+                .await
+                .context("Could not record a skipped source directory")?;
+            return Ok(None);
+        }
+    };
+    read_directory(
         connection,
         id,
-        &mut directory,
-        &mut batch,
-        script,
-        defer_counters,
-        plugins_only,
+        path,
+        fs::read_dir(descriptor_path(&directory)).await,
     )
-    .await?;
+    .await
+}
+
+async fn finish_directory(
+    connection: &mut PgConnection,
+    id: i64,
+    path: &str,
+    count: i64,
+) -> sqlx::Result<()> {
     sqlx::query!(
         "WITH removed AS (DELETE FROM scan_dirs WHERE scan_id=$1 AND path=$2 RETURNING scan_id)
          UPDATE scans SET files=files+$3,directories=directories+1 WHERE id IN (SELECT scan_id FROM removed)",
@@ -1111,8 +1254,7 @@ struct DirectoryClassification {
 }
 
 impl DirectoryClassification {
-    fn new(path: &str, mounted_roots: bool) -> Self {
-        let folder = Folder::from_path(path, mounted_roots);
+    fn new(folder: Folder) -> Self {
         Self {
             person: folder.person.is_none().then_some(None),
             albums: HashMap::new(),
