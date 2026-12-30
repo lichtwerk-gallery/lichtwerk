@@ -219,13 +219,15 @@ impl TagScript {
         )
     }
 
-    async fn tags(
+    /// Builds the Lua media table, carrying earlier plugins' tags deduplicated
+    /// by namespace and key.
+    fn media_input(
         &self,
         path: &str,
         name: &str,
         kind: MediaKind,
         previous: &[Tag],
-    ) -> Result<Vec<Tag>> {
+    ) -> mlua::Result<Table> {
         let media = self.lua.create_table()?;
         media.set("path", path)?;
         media.set("name", name)?;
@@ -246,13 +248,22 @@ impl TagScript {
                     }),
             )?,
         )?;
+        Ok(media)
+    }
+
+    /// Runs the script's tag hook with the call budget reset and instruction
+    /// limit installed.
+    async fn evaluate_hook(&self, media: Table) -> Result<Table> {
         self.library.reset_budget();
         Self::limit_instructions(&self.lua)?;
-        let values = self
-            .hook
+        self.hook
             .call_async::<Table>(media)
             .await
-            .context("Lua tags_for_media failed")?;
+            .context("Lua tags_for_media failed")
+    }
+
+    /// Validates the hook result and converts it into tags.
+    fn parse_tags(values: &Table) -> Result<Vec<Tag>> {
         let length = values.raw_len();
         ensure!(
             length <= MAX_TAGS,
@@ -265,46 +276,61 @@ impl TagScript {
                 matches!(index, Value::Integer(i) if i > 0 && i <= length as i64),
                 "Lua tags must be a dense array"
             );
-            let (value, image, description) = match value {
-                Value::String(value) => (value, None, None),
-                Value::Table(spec) => {
-                    let name = spec
-                        .raw_get::<mlua::String>("name")
-                        .context("Lua tag descriptor requires a name")?;
-                    let image = spec
-                        .raw_get::<Option<String>>("image")
-                        .context("Lua tag image must be a relative path")?;
-                    if let Some(path) = &image {
-                        library::validate_file_path(path)?;
-                    }
-                    let description = match spec.raw_get::<Value>("description")? {
-                        Value::Nil => None,
-                        Value::String(text) => {
-                            let text =
-                                text.to_str().context("Lua tag description must be UTF-8")?;
-                            let text = crate::catalog::normalize_description(text.as_ref())
-                                .context("Lua tag description may contain up to 4,000 characters and cannot contain null bytes")?;
-                            Some(text.to_owned())
-                        }
-                        _ => anyhow::bail!("Lua tag description must be a string"),
-                    };
-                    (name, image, description)
-                }
-                _ => anyhow::bail!("Lua tags must be strings or descriptors"),
-            };
-            let value = value.to_str()?;
-            let (namespace, name) = crate::catalog::tag_parts(value.as_ref())
-                .context("Lua script returned an invalid tag name")?;
-            tags.push(Tag {
-                namespace,
-                name: name.into(),
-                key: format!("name:{}", name.to_lowercase()),
-                image,
-                description,
-                plugin_priority: 0,
-            });
+            tags.push(parse_tag(value)?);
         }
         ensure!(tags.len() == length, "Lua tags must be a dense array");
         Ok(tags)
     }
+
+    async fn tags(
+        &self,
+        path: &str,
+        name: &str,
+        kind: MediaKind,
+        previous: &[Tag],
+    ) -> Result<Vec<Tag>> {
+        let media = self.media_input(path, name, kind, previous)?;
+        let values = self.evaluate_hook(media).await?;
+        Self::parse_tags(&values)
+    }
+}
+
+fn parse_tag(value: Value) -> Result<Tag> {
+    let (value, image, description) = match value {
+        Value::String(value) => (value, None, None),
+        Value::Table(spec) => {
+            let name = spec
+                .raw_get::<mlua::String>("name")
+                .context("Lua tag descriptor requires a name")?;
+            let image = spec
+                .raw_get::<Option<String>>("image")
+                .context("Lua tag image must be a relative path")?;
+            if let Some(path) = &image {
+                library::validate_file_path(path)?;
+            }
+            let description = match spec.raw_get::<Value>("description")? {
+                Value::Nil => None,
+                Value::String(text) => {
+                    let text = text.to_str().context("Lua tag description must be UTF-8")?;
+                    let text = crate::catalog::normalize_description(text.as_ref())
+                        .context("Lua tag description may contain up to 4,000 characters and cannot contain null bytes")?;
+                    Some(text.to_owned())
+                }
+                _ => anyhow::bail!("Lua tag description must be a string"),
+            };
+            (name, image, description)
+        }
+        _ => anyhow::bail!("Lua tags must be strings or descriptors"),
+    };
+    let value = value.to_str()?;
+    let (namespace, name) = crate::catalog::tag_parts(value.as_ref())
+        .context("Lua script returned an invalid tag name")?;
+    Ok(Tag {
+        namespace,
+        name: name.into(),
+        key: format!("name:{}", name.to_lowercase()),
+        image,
+        description,
+        plugin_priority: 0,
+    })
 }
